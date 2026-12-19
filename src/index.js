@@ -1,6 +1,6 @@
 import http from 'node:http';
-import { Telegram, sleep } from './tg.js';
-import { startWhatsApp, messageText, isVoice, mediaBuffer, groupMeta, requestPairingCode, waStatus } from './wa.js';
+import { Telegram } from './tg.js';
+import { startWhatsApp, messageText, isVoice, mediaBuffer } from './wa.js';
 import * as brain from './brain.js';
 import * as store from './store.js';
 import { fetchNews } from './news.js';
@@ -9,6 +9,7 @@ const TG_TOKEN = process.env.TELEGRAM_TOKEN || '';
 const OWNER = String(process.env.OWNER_TG_ID || '');
 const NEWS_CHANNEL = process.env.NEWS_CHANNEL || '@TechnologyWebsite';
 const PORT = Number(process.env.PORT || 7860);
+const WA_ENABLED = process.env.WHATSAPP_ENABLED === '1';
 
 store.loadState();
 await store.pullRemote();
@@ -18,6 +19,7 @@ store.saveState();
 const tg = new Telegram(TG_TOKEN);
 await tg.init();
 const BOT_USER = tg.me?.username || 'Pilot112_Bot';
+const BOT_ID = tg.me?.id;
 
 async function ownerNotify(text) {
   if (!OWNER) return;
@@ -25,6 +27,11 @@ async function ownerNotify(text) {
 }
 
 const MENTION_RE = /(@[A-Za-z0-9_]{3,})|((^|\s)(يا\s+)?(pilot|بايلوت|بايلت|بيلوت|بيليت)(\s|$|،|,|\.|!|؟|\?))/i;
+const QUESTION_RE = /(؟|\?|(^|\s)(ازاي|إزاي|ايه|إيه|مين|امتى|إمتى|فين|ليه|كام|هل|ممكن|عايز|محتاج|ساعدني|قولي|اشرح|فهمني|what|who|when|where|why|how|can you|could you|please)(\s|$))/i;
+const ORDER_RE = /(امنع|ممنوع|مافيش|مش مسموح|التزم|خلي بالك|من دلوقتي|من الآن|أي حد|اي حد|لو حد عمل|قاعدة جديدة)/;
+const BAN_RE = /(اطرد|اطرده|اطردي|امنعه|امنعي|اشيله|شيله|ban|kick)/i;
+const IMAGE_RE = /(ارسم|ارسمل|اعمل (لي )?(صورة|صوره)|صمم (لي )?(صورة|صوره)|عايز (صورة|صوره)|draw|generate an? image|make an? image)/i;
+const VOICE_CHANGE_RE = /(غير الصوت|غيّر الصوت|غير صوتك|غيّر صوتك|صوت تاني|صوت تانى)/i;
 
 function cleanText(t, botUser) {
   return String(t || '')
@@ -33,18 +40,40 @@ function cleanText(t, botUser) {
     .trim();
 }
 
-function isAddressed(text, { isPrivate, replyToBot, botUser }) {
+function isAddressed(text, { isPrivate, replyToBot }) {
   if (isPrivate) return true;
   if (replyToBot) return true;
-  if (text && MENTION_RE.test(text)) return true;
-  return false;
+  return !!(text && MENTION_RE.test(text));
 }
 
-async function groupContextFor(key) {
-  return store.groupInfo(key);
+function imagePromptFrom(text) {
+  if (!IMAGE_RE.test(text)) return null;
+  const cleaned = text.replace(IMAGE_RE, ' ').replace(/^(لي|ليا)\s+/, '').trim();
+  return cleaned.length > 3 ? cleaned : null;
 }
 
-async function say({ platform, chatId, userId, userName, text, wasVoice, send, sendVoiceNote, typing, groupKey, groupInfo, isPrivate }) {
+async function isGroupAdmin(chatId, userId) {
+  if (OWNER && String(userId) === OWNER) return true;
+  const key = `tg:${chatId}`;
+  const g = store.groupInfo(key) || {};
+  const cache = g.adminCache || {};
+  const hit = cache[String(userId)];
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.ok;
+  const m = await tg.getChatMember(chatId, userId);
+  const ok = !!(m && ['creator', 'administrator'].includes(m.status));
+  g.adminCache = { ...cache, [String(userId)]: { ok, at: Date.now() } };
+  store.setGroupInfo(key, g);
+  return ok;
+}
+
+const VOICE_PICK = ['Charon', 'Puck', 'Kore', 'Fenrir', 'Aoede', 'Orus', 'Leda', 'Zephyr'];
+const VOICE_LABEL = { Charon: 'راجل هادي', Puck: 'شبابي', Kore: 'ست', Fenrir: 'راجل جاد', Aoede: 'ست هادية', Orus: 'راجل واثق', Leda: 'بنت صغيرة', Zephyr: 'ست مشرقة' };
+
+function voiceMenu() {
+  return ['الأصوات المتاحة، ابعت رقم:', ...VOICE_PICK.map((v, i) => `${i + 1} ${v} (${VOICE_LABEL[v]})`), '', 'أو قول "غير الصوت" وأنا أغيّرها لوحدي.'].join('\n');
+}
+
+async function respond({ platform, chatId, userId, userName, text, wasVoice, groupKey, groupInfo, send, sendVoiceNote, sendPhoto, typing }) {
   const ukey = `${platform}:${userId}`;
   const u = store.user(ukey);
   if (userName) u.name = userName;
@@ -52,7 +81,17 @@ async function say({ platform, chatId, userId, userName, text, wasVoice, send, s
   u.last = Date.now();
   store.saveState();
 
-  const system = brain.systemPrompt({ userName, group: groupInfo || (groupKey ? store.groupInfo(groupKey) : null) });
+  const imgPrompt = imagePromptFrom(text);
+  if (imgPrompt) {
+    try { await typing?.(); } catch {}
+    const buf = await brain.image(imgPrompt);
+    if (buf) { await sendPhoto(buf, ''); return; }
+    await send('مش قادر أعمل الصورة دلوقتي، جرّب تاني.');
+    return;
+  }
+
+  const ctx = groupInfo || (groupKey ? store.groupInfo(groupKey) : null);
+  const system = brain.systemPrompt({ userName, group: ctx, orders: ctx?.orders });
   const history = store.chat(`${platform}:${chatId}`).history.slice(-12);
   store.pushHistory(`${platform}:${chatId}`, 'user', text);
 
@@ -61,69 +100,46 @@ async function say({ platform, chatId, userId, userName, text, wasVoice, send, s
   store.pushHistory(`${platform}:${chatId}`, 'assistant', out);
   store.saveState();
 
-  await send(out);
-
-  const mode = u.mode || 'both';
-  const wantVoice = mode === 'voice' || mode === 'both' || (mode === 'auto' && wasVoice);
-  if (wantVoice) {
+  if (wasVoice) {
     const ogg = await brain.tts(out, u.voice || brain.DEFAULT_VOICE);
-    if (ogg) { try { await sendVoiceNote(ogg); } catch (e) { console.log('[voice] send fail', e.message); } }
+    if (ogg) { try { await sendVoiceNote(ogg); return; } catch (e) { console.log('[voice] fail', e.message); } }
   }
+  await send(out);
 }
-
-const VOICE_MENU = [
-  'الأصوات المتاحة، اختار رقم:',
-  '1 Charon (راجل هادي)',
-  '2 Puck (شبابي)',
-  '3 Kore (ست)',
-  '4 Fenrir (راجل جاد)',
-  '5 Aoede (ست هادية)',
-  '6 Orus (راجل واثق)',
-  '7 Leda (بنت صغيرة)',
-  '8 Zephyr (ست مشرقة)',
-  '',
-  'ابعت الرقم، أو قول: بدون صوت / صوت بس / نص وصوت'
-].join('\n');
-const VOICE_PICK = ['Charon', 'Puck', 'Kore', 'Fenrir', 'Aoede', 'Orus', 'Leda', 'Zephyr'];
-
-function isArabic(s) { return /[\u0600-\u06FF]/.test(s); }
 
 async function handleCommand({ cmd, arg, ukey, userId, send, sendVoiceNote, groupKey, groupInfo, platform, chatId }) {
   const u = store.user(ukey);
   const c = cmd.toLowerCase();
+
   if (c === 'start' || c === 'help') {
     await send([
-      'أنا Pilot، وكيلك على تليجرام وواتساب.',
+      'أنا Pilot، شات بوت على تليجرام.',
       '',
-      'أقدر:',
-      '- أرد عليك نص وصوت، وأختار الصوت اللي تحبه وتغيّره وقت ما تحب',
-      '- أشتغل في الجروبات والقنوات، وأقرا قوانين الجروب وألتزم بيها',
-      '- أنشر أخبار تقنية',
-      '- أجاوب على أي سؤال وألخص وأترجم',
+      'ابعتلي رسالة نصية هرد عليك كتابة، وابعتلي فويس نوت هرد عليك فويس.',
+      'أقدر أعملك صورة لو طلبت، ألخص وأترجم، وأوصف الصور والملفات واللينكات.',
+      'في الجروبات بقرا القوانين وبرد على اللي يوجهلي كلام أو يسأل سؤال أقدر أجاوبه.',
       '',
-      'أوامر: /voice الصوت، /news الأخبار، /rules قوانين الجروب، /whatsapp ربط واتساب، /status الحالة، /reset امسح الذاكرة.'
+      'أوامر: /voice تختار صوتك، /news أخبار، /rules قوانين الجروب، /reset تمسح الكلام السابق.'
     ].join('\n'));
     return true;
   }
+
   if (c === 'voice') {
     const pick = String(arg || '').trim();
-    if (!pick) { await send(VOICE_MENU); return true; }
+    if (!pick) { await send(voiceMenu()); return true; }
     const idx = Number(pick);
     if (idx >= 1 && idx <= VOICE_PICK.length) {
       u.voice = VOICE_PICK[idx - 1];
-      u.mode = u.mode === 'text' ? 'text' : 'both';
       store.saveState();
-      await send(`تمام، صوتك بقى ${u.voice}. هسمعك عينة.`);
-      const sample = await brain.tts('أهلاً، أنا Pilot، ده صوتي الجديد. تحب نكمل كده؟', u.voice);
+      await send(`تمام، صوتك بقى ${u.voice}.`);
+      const sample = await brain.tts('أهلاً، ده صوتي الجديد. تحب نكمل كده؟', u.voice);
       if (sample) await sendVoiceNote(sample);
       return true;
     }
-    if (/بدون|نص|مش صوت/.test(pick)) { u.mode = 'text'; store.saveState(); await send('ماشي، هرد نص بس.'); return true; }
-    if (/صوت بس|صوت فقط/.test(pick)) { u.mode = 'voice'; store.saveState(); await send('ماشي، هرد صوت بس.'); return true; }
-    if (/الاتنين|نص وصوت|صوت ونص/.test(pick)) { u.mode = 'both'; store.saveState(); await send('ماشي، هرد نص وصوت.'); return true; }
-    await send(VOICE_MENU);
+    await send(voiceMenu());
     return true;
   }
+
   if (c === 'news') {
     const toChannel = /قناة|channel/i.test(String(arg || ''));
     await send(toChannel ? 'بجيب الأخبار وأنشرها على القناة...' : 'بجيب آخر الأخبار...');
@@ -142,47 +158,47 @@ async function handleCommand({ cmd, arg, ukey, userId, send, sendVoiceNote, grou
     }
     return true;
   }
+
   if (c === 'rules') {
     if (!groupKey) { await send('الأمر ده جوه الجروبات بس.'); return true; }
     const g = store.groupInfo(groupKey) || {};
-    await send([`قوانين "${g.title || 'الجروب'}":`, '', g.rules || g.description || 'مفيش قوانين مكتوبة في الجروب.'].join('\n'));
+    const lines = [`قوانين "${g.title || 'الجروب'}":`, '', g.rules || g.description || 'مفيش قوانين مكتوبة.'];
+    if (g.orders && g.orders.length) lines.push('', 'أوامر الأدمن:', ...g.orders.map(o => '- ' + o));
+    await send(lines.join('\n'));
     return true;
   }
-  if (c === 'status') {
-    await send([`تليجرام: شغال (${tg.me?.username || '-'})`, `واتساب: ${waStatus()}`].join('\n'));
-    return true;
-  }
-  if (c === 'whatsapp' || c === 'link') {
-    if (OWNER && String(userId) !== OWNER) { await send('الأمر ده لصاحب البوت بس.'); return true; }
-    const st = waStatus();
-    if (st === 'linked') { await send('واتساب مربوط بالفعل.'); return true; }
-    const phone = String(arg || '').trim() || process.env.WHATSAPP_NUMBER || '';
-    if (!phone) { await send('ابعت الرقم مع الأمر كده: /whatsapp 201234567890'); return true; }
-    await send('بجيب كود الربط...');
-    try {
-      const code = await requestPairingCode(phone);
-      const pretty = String(code).replace(/(.{4})(.{4})/, '$1-$2');
-      await send(`كود ربط واتساب Pilot للرقم ${phone}:\n\n${pretty}\n\nافتح واتساب على الرقم ده: الإعدادات > الأجهزة المرتبطة > ربط جهاز > الربط برقم الهاتف، واكتب الكود.`);
-    } catch (e) { await send('مش قدرت أجيب كود الربط: ' + e.message); }
-    return true;
-  }
+
+  if (c === 'status') { await send(`تليجرام: شغال (${tg.me?.username || '-'})`); return true; }
+
   if (c === 'reset') {
     store.chat(`${platform}:${chatId}`).history = [];
     store.saveState();
-    await send('مسحت الذاكرة.');
+    await send('مسحت الكلام السابق.');
     return true;
   }
   return false;
 }
 
-const NATURAL = [
-  { re: /(غير الصوت|غيّر الصوت|صوت تاني|عايز صوت|اختار صوت|غيّر صوتك)/i, cmd: 'voice', arg: '' },
-  { re: /(اخبار|أخبار)/i, cmd: 'news', arg: '' },
-  { re: /(القوانين|قوانين الجروب)/i, cmd: 'rules', arg: '' }
-];
+async function cycleVoice({ ukey, send, sendVoiceNote }) {
+  const u = store.user(ukey);
+  const cur = u.voice || brain.DEFAULT_VOICE;
+  const i = VOICE_PICK.indexOf(cur);
+  const next = VOICE_PICK[(i + 1) % VOICE_PICK.length];
+  u.voice = next;
+  store.saveState();
+  await send(`صوتك بقى ${next} (${VOICE_LABEL[next]}).`);
+  const sample = await brain.tts('أهلاً، ده صوتي الجديد. تحب أغيره تاني؟ قول غير الصوت.', next);
+  if (sample) await sendVoiceNote(sample);
+}
 
-async function route({ platform, chatId, userId, userName, rawText, wasVoice, send, sendVoiceNote, typing, groupKey, groupInfo, isPrivate, replyToBot }) {
-  let text = cleanText(rawText, BOT_USER);
+function resolveUsername(groupInfo, text) {
+  const m = String(text || '').match(/@([A-Za-z0-9_]{3,})/);
+  if (!m || !groupInfo?.users) return null;
+  return groupInfo.users[m[1].toLowerCase()] || null;
+}
+
+async function route({ platform, chatId, userId, userName, rawText, wasVoice, send, sendVoiceNote, sendPhoto, typing, groupKey, groupInfo, isPrivate, replyToBot, isAdmin, msgMeta }) {
+  const text = cleanText(rawText, BOT_USER);
   const ukey = `${platform}:${userId}`;
 
   if (text.startsWith('/')) {
@@ -193,26 +209,58 @@ async function route({ platform, chatId, userId, userName, rawText, wasVoice, se
   }
 
   if (!text) return;
-  const addressed = isAddressed(rawText, { isPrivate, replyToBot, botUser: BOT_USER });
-  if (!addressed) return;
 
-  for (const n of NATURAL) {
-    if (n.re.test(text) && text.length < 40) {
-      const handled = await handleCommand({ cmd: n.cmd, arg: '', ukey, userId, send, sendVoiceNote, groupKey, groupInfo, platform, chatId });
-      if (handled) return;
+  if (groupKey && isAdmin) {
+    if (BAN_RE.test(text)) {
+      const target = msgMeta?.replyUserId || resolveUsername(groupInfo, text);
+      if (target) {
+        const r = await tg.call('banChatMember', { chat_id: chatId, user_id: target, revoke_messages: true });
+        await send(r.ok ? 'اتطرد من الجروب.' : 'مش قدرت أطرده، لازم أكون أدمن وعندي صلاحية حظر الأعضاء.');
+        return;
+      }
+    }
+    if (ORDER_RE.test(text) && text.length > 10) {
+      const g = store.groupInfo(groupKey) || groupInfo || {};
+      g.orders = [...(g.orders || []), text.slice(0, 300)].slice(-20);
+      store.setGroupInfo(groupKey, g);
+      await send('تمام، سجلت الأمر وهلتزم بيه.');
+      return;
     }
   }
 
-  await say({ platform, chatId, userId, userName, text, wasVoice, send, sendVoiceNote, typing, groupKey, groupInfo, isPrivate });
+  const addressed = isAddressed(rawText, { isPrivate, replyToBot });
+  const general = !addressed && !isPrivate && groupInfo && groupInfo.autoAnswer !== false && QUESTION_RE.test(text) && text.length > 8;
+  if (!addressed && !general) return;
+
+  if (VOICE_CHANGE_RE.test(text) && text.length < 40) {
+    await cycleVoice({ ukey, send, sendVoiceNote });
+    return;
+  }
+
+  if (/(الأصوات المتاحة|الاصوات المتاحه|ايه الاصوات)/i.test(text) && text.length < 40) {
+    await send(voiceMenu());
+    return;
+  }
+
+  if (/(اخبار|أخبار)/i.test(text) && text.length < 25) {
+    const handled = await handleCommand({ cmd: 'news', arg: '', ukey, userId, send, sendVoiceNote, groupKey, groupInfo, platform, chatId });
+    if (handled) return;
+  }
+
+  console.log('[msg]', platform, 'chat=' + chatId, 'user=' + userId, 'voice=' + wasVoice, 'len=' + text.length);
+  await respond({ platform, chatId, userId, userName, text, wasVoice, groupKey, groupInfo, send, sendVoiceNote, sendPhoto, typing });
+  console.log('[replied]', platform, 'chat=' + chatId);
 }
 
 async function tgGroupInfo(chatId, chatObj) {
   const key = `tg:${chatId}`;
   const chat = chatObj || await tg.getChat(chatId);
+  const prev = store.groupInfo(key) || {};
   const info = {
+    ...prev,
     title: chat?.title || chat?.username || 'جروب',
-    description: chat?.description || chat?.bio || '',
-    rules: chat?.pinned_message?.text || chat?.pinned_message?.caption || ''
+    description: chat?.description || chat?.bio || prev.description || '',
+    rules: chat?.pinned_message?.text || chat?.pinned_message?.caption || prev.rules || ''
   };
   store.setGroupInfo(key, info);
   return { key, info };
@@ -223,13 +271,13 @@ async function onTgMembership(mc) {
   if (!chat) return;
   const status = mc.new_chat_member?.status;
   if (['member', 'administrator'].includes(status)) {
-    const { key, info } = await tgGroupInfo(chat.id, chat);
+    const { info } = await tgGroupInfo(chat.id, chat);
     const lines = [`أهلاً، أنا Pilot. اتضفت على "${info.title}".`];
     if (info.description) lines.push(`فهمت إن الجروب عن: ${info.description.slice(0, 400)}`);
     if (info.rules) lines.push(`وقوانينه: ${info.rules.slice(0, 600)}`);
-    lines.push('هرد لما حد يوجهلي رسالة أو يكتب اسمي. لو عايزني أرد على الكل قول "يا بايلوت رد على الكل".');
+    lines.push('هرد على اللي يوجهلي كلام أو يسأل سؤال أقدر أجاوبه. ولو انت أدمن وعايزني ألتزم بأوامر معينة، قولها وأنا أسجلها.');
     await tg.send(chat.id, lines.join('\n\n'));
-    await ownerNotify(`اتضفت على جروب تليجرام: ${info.title}`);
+    await ownerNotify(`اتضفت على جروب: ${info.title}`);
   }
 }
 
@@ -247,6 +295,7 @@ async function onTgUpdate(u) {
 
   let text = msg.text || msg.caption || '';
   let wasVoice = false;
+
   const photo = msg.photo && msg.photo[msg.photo.length - 1];
   if (photo) {
     const buf = await tg.downloadFile(photo.file_id);
@@ -267,6 +316,15 @@ async function onTgUpdate(u) {
       wasVoice = true;
     }
   }
+  const doc = msg.document;
+  if (doc) {
+    const buf = await tg.downloadFile(doc.file_id);
+    if (buf && buf.length < 8 * 1024 * 1024) {
+      await tg.typing(chat.id);
+      const t = await brain.describeFile(buf, doc.mime_type || 'application/octet-stream', doc.file_name || 'file');
+      if (t) text = `[بعت ملف ${doc.file_name || ''}: ${t}]\n${text}`;
+    }
+  }
 
   if (isChannel && !text.startsWith('/')) return;
   if (isGroup && !text) return;
@@ -277,15 +335,24 @@ async function onTgUpdate(u) {
     const r = await tgGroupInfo(chat.id, chat);
     groupInfo = r.info;
   }
+  if (groupKey && msg.from?.username) {
+    const g = store.groupInfo(groupKey) || {};
+    g.users = { ...(g.users || {}), [msg.from.username.toLowerCase()]: msg.from.id };
+    store.setGroupInfo(groupKey, g);
+    groupInfo = store.groupInfo(groupKey);
+  }
 
-  const replyToBot = msg.reply_to_message?.from?.id === tg.me?.id;
+  const replyToBot = msg.reply_to_message?.from?.id === BOT_ID;
+  const isAdmin = groupKey ? await isGroupAdmin(chat.id, userId) : false;
 
   await route({
     platform: 'tg', chatId: chat.id, userId, userName, rawText: text, wasVoice,
     send: (t) => tg.send(chat.id, t, msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}),
     sendVoiceNote: (ogg) => tg.sendVoice(chat.id, ogg),
+    sendPhoto: (buf, cap) => tg.sendPhoto(chat.id, buf, cap),
     typing: () => tg.typing(chat.id),
-    groupKey, groupInfo, isPrivate, replyToBot
+    groupKey, groupInfo, isPrivate, replyToBot, isAdmin,
+    msgMeta: { replyUserId: msg.reply_to_message?.from?.id }
   });
 }
 
@@ -297,66 +364,38 @@ async function onWaMessage(sock, m) {
   if (!jid || jid === 'status@broadcast') return;
   const isGroup = jid.endsWith('@g.us');
   const senderJid = isGroup ? (m.key.participant || '') : jid;
-  const pushName = m.pushName || '';
-  const selfId = waJidUser(sock.user?.id || '');
-  const selfLid = waJidUser(sock.user?.lid || '');
 
   let text = messageText(m);
   let wasVoice = false;
-  const img = m.message?.imageMessage;
-  if (img) {
-    const buf = await mediaBuffer(sock, m);
-    if (buf) {
-      try { await sock.sendPresenceUpdate('composing', jid); } catch {}
-      const desc = await brain.vision(buf, img.mimetype || 'image/jpeg');
-      if (desc) text = `[بعت صورة: ${desc}]\n${text}`;
-    }
-  }
   if (isVoice(m)) {
     const buf = await mediaBuffer(sock, m);
     if (buf) {
-      try { await sock.sendPresenceUpdate('composing', jid); } catch {}
       const t = await brain.stt(buf, 'audio/ogg', 'voice.ogg');
-      if (!t) { await sock.sendMessage(jid, { text: 'مسمعتش الصوت كويس، ابعته تاني أو اكتبه.' }); return; }
+      if (!t) return;
       text = t;
       wasVoice = true;
     }
   }
   if (!text) return;
 
-  const ctx = m.message?.extendedTextMessage?.contextInfo || m.message?.audioMessage?.contextInfo || {};
-  const mentioned = (ctx.mentionedJid || []).map(waJidUser);
-  const repliedTo = waJidUser(ctx.participant || '');
-  const replyToBot = (repliedTo && (repliedTo === selfId || repliedTo === selfLid));
-  const mentionedBot = mentioned.some(x => x === selfId || x === selfLid);
-
-  const groupKey = isGroup ? `wa:${jid}` : null;
-  let groupInfo = null;
-  if (groupKey) {
-    groupInfo = store.groupInfo(groupKey);
-    if (!groupInfo || Date.now() - (groupInfo.at || 0) > 6 * 3600 * 1000) {
-      const meta = await groupMeta(sock, jid);
-      groupInfo = { title: meta.title, description: meta.description, rules: groupInfo?.rules || '' };
-      store.setGroupInfo(groupKey, groupInfo);
-    }
-  }
-
-  const addressed = !isGroup || mentionedBot || replyToBot || MENTION_RE.test(text) || text.startsWith('/');
+  const ctx = m.message?.extendedTextMessage?.contextInfo || {};
+  const replyToBot = waJidUser(ctx.participant || '') === waJidUser(sock.user?.id || '');
 
   await route({
-    platform: 'wa', chatId: jid, userId: senderJid, userName: pushName, rawText: text, wasVoice,
+    platform: 'wa', chatId: jid, userId: senderJid, userName: m.pushName || '', rawText: text, wasVoice,
     send: (t) => sock.sendMessage(jid, { text: t }, { quoted: m }),
     sendVoiceNote: (ogg) => sock.sendMessage(jid, { audio: ogg, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: m }),
+    sendPhoto: (buf, cap) => sock.sendMessage(jid, { image: buf, caption: cap || undefined }, { quoted: m }),
     typing: () => sock.sendPresenceUpdate('composing', jid),
-    groupKey, groupInfo, isPrivate: !isGroup, replyToBot: replyToBot || mentionedBot
+    groupKey: isGroup ? `wa:${jid}` : null,
+    groupInfo: isGroup ? store.groupInfo(`wa:${jid}`) : null,
+    isPrivate: !isGroup, replyToBot, isAdmin: false
   });
 }
 
 async function onWaGroupEvent(sock, g) {
   const key = `wa:${g.id}`;
-  const info = { title: g.subject || '', description: g.desc || '', rules: store.groupInfo(key)?.rules || '' };
-  store.setGroupInfo(key, info);
-  console.log('[wa] group', info.title);
+  store.setGroupInfo(key, { ...(store.groupInfo(key) || {}), title: g.subject || '', description: g.desc || '' });
 }
 
 export { route, handleCommand };
@@ -366,7 +405,20 @@ const NO_START = process.env.PILOT_NO_START === '1';
 const server = NO_START ? null : http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, tg: tg.me?.username || null, wa: globalThis.__wa?.user?.id || null, up: Math.round(process.uptime()) }));
+    res.end(JSON.stringify({ ok: true, tg: tg.me?.username || null, up: Math.round(process.uptime()) }));
+    return;
+  }
+  if (req.url.startsWith('/selftest')) {
+    const k = new URL(req.url, 'http://x').searchParams.get('k');
+    if (!process.env.SELFTEST_KEY || k !== process.env.SELFTEST_KEY) { res.writeHead(403); res.end('no'); return; }
+    (async () => {
+      const out = {};
+      try { const t0 = Date.now(); const r = await brain.reply({ system: 'انت شات بوت. رد بسطر واحد.', text: 'قول تمام' }); out.text = { ms: Date.now() - t0, sample: r.slice(0, 80) }; } catch (e) { out.text = { error: e.message }; }
+      try { const t0 = Date.now(); const o = await brain.tts('اختبار الصوت', 'Charon'); out.tts = { ms: Date.now() - t0, bytes: o ? o.length : 0 }; } catch (e) { out.tts = { error: e.message }; }
+      try { const t0 = Date.now(); const b = await brain.image('قطة صغيرة'); out.image = { ms: Date.now() - t0, bytes: b ? b.length : 0 }; } catch (e) { out.image = { error: e.message }; }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(out));
+    })();
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -378,20 +430,13 @@ if (TG_TOKEN && !NO_START) {
   tg.poll(onTgUpdate).catch(e => console.log('[tg] poll crashed', e.message));
 }
 
-if (process.env.WHATSAPP_ENABLED !== '0' && !NO_START) {
+if (WA_ENABLED && !NO_START) {
   const bucket = state.wa || (state.wa = {});
-  startWhatsApp({
-    bucket,
-    save: () => store.saveState(),
-    onPairingCode: async (kind) => {
-      if (kind === 'LOGOUT') await ownerNotify('واتساب فصل الربط. لو عايز تربطه تاني ابعت /whatsapp ورقمك.');
-    },
-    onMessage: onWaMessage,
-    onGroupEvent: onWaGroupEvent
-  }).then(() => console.log('[wa] started')).catch(e => console.log('[wa] start fail', e.message));
+  startWhatsApp({ bucket, save: () => store.saveState(), onPairingCode: async () => {}, onMessage: onWaMessage, onGroupEvent: onWaGroupEvent })
+    .then(() => console.log('[wa] started')).catch(e => console.log('[wa] start fail', e.message));
 }
 
-if (!NO_START) await ownerNotify('Pilot اشتغل. تيليجرام جاهز. لربط واتساب ابعت /whatsapp ورقمك.');
+if (!NO_START) await ownerNotify('Pilot شغال.');
 
 process.on('unhandledRejection', (e) => console.log('[unhandled]', e?.message || e));
 process.on('uncaughtException', (e) => console.log('[uncaught]', e?.message || e));

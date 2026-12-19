@@ -8,8 +8,7 @@ RUN npm install --omit=dev --no-audit --no-fund
 
 COPY src ./src
 
-RUN mkdir -p /data && chown -R 1000:1000 /app /data
-USER 1000
+RUN mkdir -p /data
 
 ENV PORT=7860 DATA_DIR=/data NODE_ENV=production
 EXPOSE 7860

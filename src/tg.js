@@ -24,7 +24,6 @@ export class Telegram {
       { command: 'voice', description: 'اختار صوت الرد' },
       { command: 'news', description: 'انشر آخر الأخبار' },
       { command: 'rules', description: 'اقرأ قوانين الجروب' },
-      { command: 'whatsapp', description: 'كود ربط واتساب' },
       { command: 'status', description: 'حالة البوت' },
       { command: 'reset', description: 'امسح الذاكرة' },
       { command: 'help', description: 'المساعدة' }
@@ -49,6 +48,17 @@ export class Telegram {
     const r = await fetch(`${this.base}/sendVoice`, { method: 'POST', body: fd });
     const j = await r.json();
     if (!j.ok) console.log('[tg] sendVoice error', j.error_code, j.description);
+    return j;
+  }
+
+  async sendPhoto(chatId, buffer, caption = '') {
+    const fd = new FormData();
+    fd.append('chat_id', String(chatId));
+    fd.append('photo', new Blob([buffer], { type: 'image/jpeg' }), 'pilot.jpg');
+    if (caption) fd.append('caption', caption);
+    const r = await fetch(`${this.base}/sendPhoto`, { method: 'POST', body: fd });
+    const j = await r.json();
+    if (!j.ok) console.log('[tg] sendPhoto error', j.error_code, j.description);
     return j;
   }
 

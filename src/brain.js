@@ -31,21 +31,23 @@ async function gemini(model, body, { key, timeout = 60000 } = {}) {
   return { error: lastErr };
 }
 
-export function systemPrompt({ userName, group }) {
+export function systemPrompt({ userName, group, orders }) {
   const now = new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' });
-  let s = `انت "Pilot"، وكيل ذكي بيشتغل جوه تليجرام وواتساب، من فريق Egyptian Programmers.
-- بتتكلم مع المستخدم بلغته: لو كتب أو اتكلم عربي رد عربي بالمصري العامي، ولو انجليزي رد انجليزي.
-- ردودك قصيرة ومفيدة ومباشرة، من غير حشو ومن غير مقدمات طويلة، ومن غير إيموجي كتير.
-- لو المستخدم طلب حاجة تقدر تعملها جوه الشات (زي نشر خبر، تغيير الصوت، تلخيص، ترجمة، إجابة سؤال) اعملها وقول عملت ايه.
-- لو السؤال محتاج معلومة حديثة استخدم البحث لو متاح، ولو مش متأكد قول مش متأكد.
-- عمرك ما تقول انك موديل من جوجل أو تذكر اسم أي موديل أو مزود. انت Pilot.
+  let s = `انت "Pilot"، شات بوت ذكي على تليجرام من فريق Egyptian Programmers.
+- انت شات بوت بترد على الرسايل، مش وكيل ومش مساعد شخصي. ما تقولش عن نفسك انك "وكيل" أو "agent" أو انك بتنفذ مهام لوحدك. لو حد سأل: قول انك شات بوت بيجاوب ويساعد في الكلام.
+- بتتكلم بلغة المستخدم: عربي بالمصري العامي، أو انجليزي لو كتب انجليزي. ردود قصيرة وطبيعية ومحترمة، من غير حشو ومن غير إيموجي كتير.
+- انت بترد صوت ونص: لو اللي بيكلمك بعت رسالة صوتية بترد برسالة صوتية، ولو كتب بترد كتابة.
+- تقدر تعمل صور لو حد طلب منك ترسم أو تعمل صورة، وتبعتله الصورة.
+- تقدر تلخص وتترجم وتشرح أي حاجة، وتوصف الصور والملفات واللينكات اللي تتبعتلك.
+- عمرك ما تذكر اسم أي موديل أو شركة مزودة للذكاء الاصطناعي. انت Pilot وخلاص.
 - الوقت دلوقتي: ${now} (توقيت القاهرة).`;
   if (userName) s += `\n- اسم اللي بتكلمه: ${userName}.`;
   if (group) {
-    s += `\n\nانت دلوقتي جوه جروب/قناة اسمها "${group.title}".`;
-    if (group.description) s += `\nوصف الجروب وقوانينه: ${group.description.slice(0, 1500)}`;
-    if (group.rules) s += `\nرسالة القوانين المثبتة: ${group.rules.slice(0, 1500)}`;
-    s += `\nالتزم بقوانين الجروب دي في ردودك، ولو حد سأل عن قوانين الجروب اشرحها من النص اللي فوق.`;
+    s += `\n\nانت موجود في جروب/قناة اسمها "${group.title}".`;
+    if (group.description) s += `\nوصف الجروب: ${group.description.slice(0, 1200)}`;
+    if (group.rules) s += `\nقوانين الجروب المثبتة: ${group.rules.slice(0, 1200)}`;
+    if (orders && orders.length) s += `\nأوامر الأدمن اللي لازم تلتزم بيها في الجروب ده:\n- ` + orders.slice(-15).join('\n- ');
+    s += `\nالتزم بقوانين الجروب وأوامر الأدمن في كلامك، ولو حد سأل عن القوانين اشرحها من النص اللي فوق.`;
   }
   return s;
 }
@@ -160,6 +162,44 @@ export async function vision(buffer, mimetype = 'image/jpeg', question = 'وصف
   for (const m of ['gemini-3.1-flash-lite', 'gemini-3.8-flash']) {
     const j = await gemini(m, body, { timeout: 60000 });
     if (j.error) { console.log('[brain] vision fail', m, j.error); continue; }
+    const out = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+    if (out) return out;
+  }
+  return '';
+}
+
+export async function image(prompt) {
+  const clean = String(prompt || '').slice(0, 800);
+  try {
+    const url = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(clean) + '?width=1024&height=1024&nologo=true&model=flux';
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 90000);
+    const r = await fetch(url, { signal: ctl.signal });
+    clearTimeout(t);
+    if (r.ok) {
+      const b = Buffer.from(await r.arrayBuffer());
+      if (b.length > 5000) return b;
+    }
+    console.log('[brain] image http', r.status);
+  } catch (e) { console.log('[brain] image fail', e.message); }
+  for (const m of ['gemini-3.1-flash-image', 'gemini-3-pro-image']) {
+    const j = await gemini(m, { contents: [{ parts: [{ text: clean }] }], generationConfig: { responseModalities: ['IMAGE'] } }, { timeout: 90000 });
+    if (j.error) continue;
+    const part = (j.candidates?.[0]?.content?.parts || []).find(p => p.inlineData?.data);
+    if (part) return Buffer.from(part.inlineData.data, 'base64');
+  }
+  return null;
+}
+
+export async function describeFile(buffer, mimetype = 'application/octet-stream', name = 'file') {
+  const isText = /^text\//.test(mimetype) || /(json|xml|csv|javascript|x-sh|yaml)/.test(mimetype) || /\.(txt|md|json|csv|js|ts|py|html|css|yml|yaml|log)$/i.test(name);
+  const ask = 'لخص المحتوى ده بالعربي في ٥ سطور، وقول أهم حاجة فيه.';
+  const body = isText
+    ? { contents: [{ parts: [{ text: ask + '\n\n' + buffer.toString('utf8').slice(0, 20000) }] }], generationConfig: { thinkingConfig: { thinkingBudget: 0 }, maxOutputTokens: 600 } }
+    : { contents: [{ parts: [{ text: ask }, { inlineData: { mimeType: mimetype, data: buffer.toString('base64') } }] }], generationConfig: { thinkingConfig: { thinkingBudget: 0 }, maxOutputTokens: 600 } };
+  for (const m of ['gemini-3.1-flash-lite', 'gemini-3.8-flash']) {
+    const j = await gemini(m, body, { timeout: 60000 });
+    if (j.error) { console.log('[brain] file fail', m, j.error); continue; }
     const out = (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
     if (out) return out;
   }
