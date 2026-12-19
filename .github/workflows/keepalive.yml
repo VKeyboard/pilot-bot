@@ -1,0 +1,12 @@
+name: keepalive
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch: {}
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: ping
+        run: |
+          curl -s -m 20 -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer ${{ secrets.HF_TOKEN }}" "${{ secrets.PILOT_URL }}/health" || true
