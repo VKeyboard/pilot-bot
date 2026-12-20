@@ -102,9 +102,10 @@ async function respond({ platform, chatId, userId, userName, text, wasVoice, gro
 
   if (wasVoice) {
     const ogg = await brain.tts(out, u.voice || brain.DEFAULT_VOICE);
-    if (ogg) { try { await sendVoiceNote(ogg); return; } catch (e) { console.log('[voice] fail', e.message); } }
+    if (ogg) { try { await sendVoiceNote(ogg); console.log('[sent] voice', ogg.length); return; } catch (e) { console.log('[voice] fail', e.message); } }
   }
   await send(out);
+  console.log('[sent] text', out.length);
 }
 
 async function handleCommand({ cmd, arg, ukey, userId, send, sendVoiceNote, groupKey, groupInfo, platform, chatId }) {
@@ -197,7 +198,15 @@ function resolveUsername(groupInfo, text) {
   return groupInfo.users[m[1].toLowerCase()] || null;
 }
 
-async function route({ platform, chatId, userId, userName, rawText, wasVoice, send, sendVoiceNote, sendPhoto, typing, groupKey, groupInfo, isPrivate, replyToBot, isAdmin, msgMeta }) {
+async function route(args) {
+  try { return await routeInner(args); }
+  catch (e) {
+    console.log('[route-fail]', e?.message || e);
+    try { await args.send('حصلت مشكلة عندي في الرد، جرّب تاني بعد لحظة.'); } catch {}
+  }
+}
+
+async function routeInner({ platform, chatId, userId, userName, rawText, wasVoice, send, sendVoiceNote, sendPhoto, typing, groupKey, groupInfo, isPrivate, replyToBot, isAdmin, msgMeta }) {
   const text = cleanText(rawText, BOT_USER);
   const ukey = `${platform}:${userId}`;
 
@@ -406,6 +415,43 @@ const server = NO_START ? null : http.createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, tg: tg.me?.username || null, up: Math.round(process.uptime()) }));
+    return;
+  }
+  if (req.url.startsWith('/wa/')) {
+    const u = new URL(req.url, 'http://x');
+    const k = u.searchParams.get('k');
+    if (!process.env.SELFTEST_KEY || k !== process.env.SELFTEST_KEY) { res.writeHead(403); res.end('no'); return; }
+    (async () => {
+      try {
+        const sock = globalThis.__wa;
+        if (!sock) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'whatsapp not started' })); return; }
+        if (u.pathname === '/wa/status') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ registered: !!sock.authState?.creds?.registered, user: sock.user?.id || null, connected: !!sock.ws?.isOpen }));
+          return;
+        }
+        if (u.pathname === '/wa/pair') {
+          const phone = (u.searchParams.get('phone') || process.env.WHATSAPP_NUMBER || '').replace(/[^0-9]/g, '');
+          const code = await sock.requestPairingCode(phone);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ phone, code, pretty: String(code).replace(/(.{4})(.{4})/, '$1-$2') }));
+          return;
+        }
+        if (u.pathname === '/wa/qr') {
+          const qr = globalThis.__lastQr;
+          if (!qr) { res.writeHead(404); res.end('no qr'); return; }
+          const QR = (await import('qrcode')).default;
+          const buf = await QR.toBuffer(qr, { width: 700 });
+          res.writeHead(200, { 'Content-Type': 'image/png' });
+          res.end(buf);
+          return;
+        }
+        res.writeHead(404); res.end('unknown');
+      } catch (e) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: e.message }));
+      }
+    })();
     return;
   }
   if (req.url.startsWith('/selftest')) {
